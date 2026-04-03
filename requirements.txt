@@ -1,0 +1,5 @@
+anthropic
+pyaudiowpatch
+faster-whisper
+numpy
+deepgram-sdk

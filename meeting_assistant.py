@@ -65,6 +65,23 @@ def detect_device():
 
 WHISPER_DEVICE = detect_device()
 
+def _check_whisper_available():
+    """subprocess로 WhisperModel 로딩 가능 여부를 안전하게 테스트 (segfault 방지)"""
+    import subprocess
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c",
+             "from faster_whisper import WhisperModel; "
+             "WhisperModel('tiny', device='cpu', compute_type='int8'); "
+             "print('OK')"],
+            capture_output=True, text=True, timeout=120)
+        return result.stdout.strip() == "OK"
+    except Exception:
+        return False
+
+# None = 아직 체크 안됨, True/False = 결과 확정
+WHISPER_AVAILABLE = None
+
 # 폰트 설정
 FONT_KR = "Noto Sans KR"
 FONT_EN = "Segoe UI"
@@ -169,15 +186,21 @@ class MeetingAssistant:
                  font=(FONT_EN, 8), bg=BG, fg="#333345").pack(side="left")
 
         # Whisper 모델 토글
-        self._whisper_var = tk.StringVar(value=WHISPER_MODEL)
+        # 시작 시 Deepgram 기본, 백그라운드에서 Whisper 가용성 체크 후 버튼 활성화
+        default_stt = "deepgram" if DEEPGRAM_API_KEY else WHISPER_MODEL
+        self._whisper_var = tk.StringVar(value=default_stt)
         tk.Label(toggle_frame, text="STT:",
                  font=(FONT_EN, 8), bg=BG, fg=MUTED).pack(side="left", padx=(0, 3))
 
-        stt_options = [("base", "Base"), ("small", "Small"),
-                       ("medium", "Med"), ("distil-small.en", "Distil-S"),
-                       ("distil-medium.en", "Distil-M")]
+        self._whisper_options = [("base", "Base"), ("small", "Small"),
+                                 ("medium", "Med"), ("distil-small.en", "Distil-S"),
+                                 ("distil-medium.en", "Distil-M")]
+        stt_options = []
         if DEEPGRAM_API_KEY:
             stt_options.append(("deepgram", "Deepgram"))
+
+        # 백그라운드에서 Whisper 가용성 체크
+        threading.Thread(target=self._check_whisper_bg, daemon=True).start()
 
         self._model_btns = {}
         for name, label in stt_options:
@@ -276,8 +299,8 @@ class MeetingAssistant:
     def _get_llm_model_id(self):
         v = self._llm_var.get()
         if v == "haiku":
-            return "claude-3-haiku-20240307"
-        return "claude-sonnet-4-5"
+            return "claude-haiku-4-5-20251001"
+        return "claude-sonnet-4-6-20250415"
 
     def _switch_llm(self, name):
         self._llm_var.set(name)
@@ -325,6 +348,25 @@ class MeetingAssistant:
                 self.root.after(0, lambda: self._status(
                     f"모델 전환 실패: {e}", "#ef4444"))
         threading.Thread(target=reload, daemon=True).start()
+
+    def _check_whisper_bg(self):
+        """백그라운드에서 Whisper 가용성 체크, 가능하면 버튼 추가"""
+        global WHISPER_AVAILABLE
+        WHISPER_AVAILABLE = _check_whisper_available()
+        if WHISPER_AVAILABLE:
+            def add_buttons():
+                for name, label in self._whisper_options:
+                    btn = tk.Button(
+                        self._model_btns["deepgram"].master if "deepgram" in self._model_btns
+                        else list(self._model_btns.values())[0].master,
+                        text=label,
+                        font=(FONT_EN, 7, "bold"),
+                        relief="flat", padx=5, pady=2, cursor="hand2",
+                        command=lambda n=name: self._switch_model(n))
+                    btn.pack(side="left", padx=1)
+                    self._model_btns[name] = btn
+                self._update_model_btns()
+            self.root.after(0, add_buttons)
 
     def _is_deepgram_mode(self):
         return self._whisper_var.get() == "deepgram"
@@ -385,8 +427,8 @@ class MeetingAssistant:
             except Exception as e:
                 errors.append(f"오디오 장치 오류: {e}")
 
-        # 2) Whisper (Deepgram 모드면 스킵)
-        if not self._is_deepgram_mode() and not self._whisper_model and not errors:
+        # 2) Whisper (Deepgram 모드 또는 Whisper 불가면 스킵)
+        if not self._is_deepgram_mode() and WHISPER_AVAILABLE is not False and not self._whisper_model and not errors:
             try:
                 from faster_whisper import WhisperModel
                 selected_model = self._whisper_var.get()
@@ -658,18 +700,35 @@ class MeetingAssistant:
             except queue.Empty:
                 continue
 
+            # 큐에 밀린 문장이 있으면 묶어서 한번에 번역
+            lines = [text]
+            while not self.translate_queue.empty():
+                try:
+                    lines.append(self.translate_queue.get_nowait())
+                except queue.Empty:
+                    break
+            combined = "\n".join(lines)
+            is_batch = len(lines) > 1
+
             try:
+                system_prompt = (
+                    "Translate the following English to natural Korean. "
+                    "Output ONLY the plain Korean translation, nothing else. "
+                    "Do NOT output HTML, XML, code, markdown, or any markup tags. "
+                    "Only plain Korean text."
+                )
+                if is_batch:
+                    system_prompt += (
+                        "\nThe input contains multiple lines. "
+                        "Translate each line separately, keeping one translation per line."
+                    )
+
                 # 스트리밍 번역 - 토큰 단위로 표시
                 stream = self._claude_client.messages.stream(
                     model=self._get_llm_model_id(),
-                    max_tokens=300,
-                    system=(
-                        "Translate the following English to natural Korean. "
-                        "Output ONLY the plain Korean translation, nothing else. "
-                        "Do NOT output HTML, XML, code, markdown, or any markup tags. "
-                        "Only plain Korean text."
-                    ),
-                    messages=[{"role": "user", "content": text}],
+                    max_tokens=300 * len(lines),
+                    system=system_prompt,
+                    messages=[{"role": "user", "content": combined}],
                 )
                 # 번역 줄 시작
                 self.root.after(0, lambda: self._start_stream_line(self.ko_text))
